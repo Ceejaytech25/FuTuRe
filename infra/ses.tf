@@ -68,3 +68,118 @@ resource "aws_route53_record" "dmarc" {
     "v=DMARC1; p=${var.dmarc_policy}; adkim=r; aspf=r;${var.dmarc_report_email != "" ? " rua=mailto:${var.dmarc_report_email};" : ""}"
   ]
 }
+
+# ── SES Bounce & Complaint Notifications (issue #1729) ─────────────────────
+# Configuration set with dedicated SNS topics so bounces and complaints are
+# published for automated suppression-list and sender-reputation handling.
+
+resource "aws_sesv2_configuration_set" "transactional" {
+  count                  = local.ses_enabled ? 1 : 0
+  configuration_set_name = "${local.name_prefix}-ses-transactional"
+
+  reputation_options {
+    reputation_metrics_enabled = true
+  }
+
+  sending_options {
+    sending_enabled = true
+  }
+}
+
+resource "aws_sns_topic" "ses_bounces" {
+  count = local.ses_enabled ? 1 : 0
+  name  = "${local.name_prefix}-ses-bounces"
+}
+
+resource "aws_sns_topic" "ses_complaints" {
+  count = local.ses_enabled ? 1 : 0
+  name  = "${local.name_prefix}-ses-complaints"
+}
+
+data "aws_iam_policy_document" "ses_bounces_topic" {
+  count = local.ses_enabled ? 1 : 0
+
+  statement {
+    sid       = "AllowSESPublishBounces"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.ses_bounces[0].arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ses.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "ses_complaints_topic" {
+  count = local.ses_enabled ? 1 : 0
+
+  statement {
+    sid       = "AllowSESPublishComplaints"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.ses_complaints[0].arn]
+
+    principals {
+      type        = "Service"
+      identifiers = ["ses.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
+}
+
+resource "aws_sns_topic_policy" "ses_bounces" {
+  count  = local.ses_enabled ? 1 : 0
+  arn    = aws_sns_topic.ses_bounces[0].arn
+  policy = data.aws_iam_policy_document.ses_bounces_topic[0].json
+}
+
+resource "aws_sns_topic_policy" "ses_complaints" {
+  count  = local.ses_enabled ? 1 : 0
+  arn    = aws_sns_topic.ses_complaints[0].arn
+  policy = data.aws_iam_policy_document.ses_complaints_topic[0].json
+}
+
+resource "aws_sesv2_configuration_set_event_destination" "bounces" {
+  count                  = local.ses_enabled ? 1 : 0
+  configuration_set_name = aws_sesv2_configuration_set.transactional[0].configuration_set_name
+  event_destination_name = "bounces-sns"
+
+  event_destination {
+    enabled              = true
+    matching_event_types = ["BOUNCE"]
+
+    sns_destination {
+      topic_arn = aws_sns_topic.ses_bounces[0].arn
+    }
+  }
+}
+
+resource "aws_sesv2_configuration_set_event_destination" "complaints" {
+  count                  = local.ses_enabled ? 1 : 0
+  configuration_set_name = aws_sesv2_configuration_set.transactional[0].configuration_set_name
+  event_destination_name = "complaints-sns"
+
+  event_destination {
+    enabled              = true
+    matching_event_types = ["COMPLAINT"]
+
+    sns_destination {
+      topic_arn = aws_sns_topic.ses_complaints[0].arn
+    }
+  }
+}
+
+data "aws_caller_identity" "current" {}
